@@ -520,6 +520,22 @@
     padding: 5px 10px; cursor: pointer; margin-top: 10px;
   }
   .diag-clear-btn:hover{ border-color: var(--amber); color: var(--amber); }
+  .history-banner{
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    border: 1px solid rgba(232,163,61,0.45); background: rgba(232,163,61,0.07);
+    padding: 10px 12px; margin-bottom: 10px; font-size: 12.5px; color: var(--chalk);
+  }
+  .history-warn{
+    margin-top: 6px; padding: 6px 8px; font-size: 11.5px;
+    color: var(--amber); border-left: 2px solid var(--amber); background: rgba(232,163,61,0.06);
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+  }
+  .history-fix-btn{
+    background: transparent; border: 1px solid var(--amber); color: var(--amber);
+    font-family:'Oswald', sans-serif; font-size: 10px; letter-spacing: 0.06em; text-transform:uppercase;
+    padding: 5px 10px; cursor:pointer; flex-shrink:0;
+  }
+  .history-fix-btn:hover{ background: rgba(232,163,61,0.12); }
   @media (max-width: 480px){
     .status-strip{ grid-template-columns: 1fr; }
     .pot-grid{ grid-template-columns: 1fr; }
@@ -678,8 +694,12 @@
 <script>
   const LEAGUE_ID = "627960";
   const STANDINGS_URL = `https://fantasy.premierleague.com/api/leagues-classic/${LEAGUE_ID}/standings/`;
-  const BOOTSTRAP_URL = `https://fantasy.premierleague.com/api/bootstrap-static/`;
   const SHOT_LOG_KEY = "shot-log-v1";
+  const SUSPENSIONS_KEY = "suspensions-v2";
+  const LEGACY_SUSPENDED_KEY = "suspended-entries-v1";
+  const LEGACY_SUSPENSION_START_GW = 3;
+  const CACHE_HISTORIES_KEY = "cache-histories-v2";
+  const CACHE_MAX_AGE_MS = 3 * 60 * 60 * 1000; // older than this → fetch live automatically
 
   const PROXY_BUILDERS = [
     url => "/.netlify/functions/fpl-proxy?url=" + encodeURIComponent(url),
@@ -688,6 +708,7 @@
     url => "https://proxy.corsfix.com/?" + url
   ];
 
+  // ---- Shared storage (Netlify Function + Netlify Blobs) ----
   const remoteStorage = {
     async get(key){
       const res = await fetch(`/.netlify/functions/data?key=${encodeURIComponent(key)}`);
@@ -733,6 +754,7 @@
     }
   }
 
+  // ---- Diagnostics ----
   let activeRequests = 0;
   let diagCompleteTimer = null;
 
@@ -779,6 +801,11 @@
     renderDiag();
   }
 
+  function proxyHostOf(proxyUrl){
+    try{ return new URL(proxyUrl.split('?')[0].split('/fetch/')[0], location.href).hostname; }
+    catch(_){ return proxyUrl.slice(0,40); }
+  }
+
   function renderDiag(){
     const el = document.getElementById('diag-log');
     if(!el) return;
@@ -788,10 +815,9 @@
     }
     el.innerHTML = diagLog.map(e => {
       const t = e.time.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
-      const proxyHost = (() => { try{ return new URL(e.proxyUrl.split('?')[0].split('/fetch/')[0]).hostname; }catch(_){ return e.proxyUrl.slice(0,40); } })();
       return `<div class="diag-entry ${e.ok ? 'ok' : 'fail'}">`
         + `<span class="diag-time">${t}</span>`
-        + `${e.ok ? '✓' : '✗'} ${escapeHtml(proxyHost)} → ${escapeHtml(e.target)}\n${escapeHtml(e.detail)}`
+        + `${e.ok ? '✓' : '✗'} ${escapeHtml(proxyHostOf(e.proxyUrl))} → ${escapeHtml(e.target)}\n${escapeHtml(e.detail)}`
         + `</div>`;
     }).join('');
   }
@@ -805,8 +831,7 @@
     if(diagLog.length === 0) return 'No requests logged yet.';
     return diagLog.map(e => {
       const t = e.time.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
-      const proxyHost = (() => { try{ return new URL(e.proxyUrl.split('?')[0].split('/fetch/')[0]).hostname; }catch(_){ return e.proxyUrl.slice(0,40); } })();
-      return `${t} ${e.ok ? 'OK' : 'FAIL'} ${proxyHost} -> ${e.target}\n${e.detail}`;
+      return `${t} ${e.ok ? 'OK' : 'FAIL'} ${proxyHostOf(e.proxyUrl)} -> ${e.target}\n${e.detail}`;
     }).join('\n\n');
   }
 
@@ -839,168 +864,194 @@
     }
   });
 
-  let lastStandings = null;
+  // ---- State ----
+  // Everything on the page (standings table, movement chart, this week's
+  // winner/loser, shot log) is derived from ONE source: each manager's
+  // /history/ data. The league /standings/ endpoint is only used to get the
+  // list of members + league name, because FPL can leave it frozen on an old
+  // gameweek while the per-manager history keeps updating.
   let ALL_ENTRIES = [];
-  let currentWinners = [];
-  let currentLosers = [];
+  let HISTORIES = [];
+  let WEEKLY = {};     // entry -> { event: { pts, total } }
+  let RANKS = {};      // entry -> { event: rank }
+  let EVENTS = [];     // [1..latest]
+  let RESULTS = {};    // event -> { rows, winners, losers, decided }
   let CURRENT_GW = null;
   let shotLog = [];
-  let SUSPENDED_IDS = new Set();
+  let SUSPENSIONS = {}; // entry -> [{ from, to }]  (to = null → still suspended)
   let currentModalEntry = null;
 
-  const SUSPENDED_KEY = "suspended-entries-v1";
+  // ---- Suspensions (per-gameweek, so past weeks stay correct) ----
+  function isSuspendedAt(entryId, gw){
+    const periods = SUSPENSIONS[entryId] || [];
+    return periods.some(p => gw >= p.from && (p.to === null || p.to === undefined || gw <= p.to));
+  }
 
-  async function loadSuspended(){
+  function isSuspendedNow(entryId){
+    return CURRENT_GW !== null && isSuspendedAt(entryId, CURRENT_GW);
+  }
+
+  async function loadSuspensions(){
+    let v2;
     try{
-      const result = await remoteStorage.get(SUSPENDED_KEY);
-      SUSPENDED_IDS = new Set(result ? JSON.parse(result.value) : []);
+      v2 = await remoteStorage.get(SUSPENSIONS_KEY);
     }catch(err){
-      SUSPENDED_IDS = new Set();
+      return; // couldn't reach storage — keep whatever we already have
+    }
+    if(v2){
+      try{ SUSPENSIONS = JSON.parse(v2.value) || {}; }catch(e){ SUSPENSIONS = {}; }
+      return;
+    }
+    // First run on the new format: migrate the old flat list (suspended
+    // from gameweek 3, as agreed).
+    try{
+      const v1 = await remoteStorage.get(LEGACY_SUSPENDED_KEY);
+      if(v1){
+        const ids = JSON.parse(v1.value) || [];
+        SUSPENSIONS = {};
+        ids.forEach(id => { SUSPENSIONS[id] = [{ from: LEGACY_SUSPENSION_START_GW, to: null }]; });
+        await saveSuspensions();
+      }
+    }catch(err){ /* nothing to migrate */ }
+  }
+
+  async function saveSuspensions(){
+    try{
+      await remoteStorage.set(SUSPENSIONS_KEY, JSON.stringify(SUSPENSIONS));
+    }catch(err){
+      console.error('Could not save suspensions', err);
     }
   }
 
-  async function saveSuspended(){
-    try{
-      await remoteStorage.set(SUSPENDED_KEY, JSON.stringify(Array.from(SUSPENDED_IDS)));
-    }catch(err){
-      console.error('Could not save suspended list', err);
-    }
-  }
-
-  // Suspending/reinstating changes who's eligible to nominate or drink, so
-  // both the standings view (winner/loser highlighting) and the live shot
-  // log for the current gameweek need to be recomputed immediately.
   async function toggleSuspended(entryId){
-    if(SUSPENDED_IDS.has(entryId)) SUSPENDED_IDS.delete(entryId);
-    else SUSPENDED_IDS.add(entryId);
-    await saveSuspended();
-    if(lastStandings) renderStandings(lastStandings);
+    const periods = SUSPENSIONS[entryId] || [];
+    const open = periods.find(p => p.to === null || p.to === undefined);
+    if(open){
+      // Reinstate from the current gameweek: still suspended through the previous one.
+      const lastSuspended = CURRENT_GW - 1;
+      if(lastSuspended < open.from) SUSPENSIONS[entryId] = periods.filter(p => p !== open);
+      else open.to = lastSuspended;
+      if(SUSPENSIONS[entryId] && SUSPENSIONS[entryId].length === 0) delete SUSPENSIONS[entryId];
+    }else{
+      const answer = window.prompt('Suspend from which gameweek?', String(CURRENT_GW));
+      if(answer === null) return;
+      const from = parseInt(answer, 10);
+      if(!from || from < 1) return;
+      periods.push({ from, to: null });
+      SUSPENSIONS[entryId] = periods;
+    }
+    await saveSuspensions();
+    computeDerived(HISTORIES);
+    renderStandings();
+    renderStatusStrip();
     await syncShotLog();
   }
 
-  const CACHE_STANDINGS_KEY = "cache-standings-v1";
-  const CACHE_CURRENT_GW_KEY = "cache-current-gw-v1";
-  const CACHE_HISTORIES_KEY = "cache-histories-v1";
+  // ---- Derive weekly scores, ranks, and each gameweek's winners/losers ----
+  function computeDerived(histories){
+    HISTORIES = histories;
+    ALL_ENTRIES = histories.map(h => ({ entry: h.entry, entry_name: h.entry_name, player_name: h.player_name }));
 
-  async function fetchStandings(){
-    const wrap = document.getElementById('standings-wrap');
-    wrap.innerHTML = '<div class="loading">Fetching live standings…</div>';
-    try{
-      const data = await fetchJSON(STANDINGS_URL);
-      lastStandings = data;
-      renderStandings(data);
-      document.getElementById('last-updated').textContent =
-        'Updated ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-      try{
-        await remoteStorage.set(CACHE_STANDINGS_KEY, JSON.stringify({ data, ts: Date.now() }));
-      }catch(cacheErr){ console.warn('Could not cache standings', cacheErr); }
-    }catch(err){
-      console.error(err);
-      let cached = null;
-      try{
-        const stored = await remoteStorage.get(CACHE_STANDINGS_KEY);
-        if(stored) cached = JSON.parse(stored.value);
-      }catch(cacheErr){ }
-      if(cached){
-        lastStandings = cached.data;
-        renderStandings(cached.data);
-        const ago = new Date(cached.ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-        document.getElementById('last-updated').textContent =
-          `Couldn't refresh — showing standings from ${ago}`;
-      }else{
-        wrap.innerHTML = '<div class="error-msg">Couldn\'t reach the FPL API right now. Hit refresh to try again.</div>';
+    const maxEvent = Math.max(0, ...histories.flatMap(h => h.current.map(c => c.event)));
+    EVENTS = [];
+    for(let ev = 1; ev <= maxEvent; ev++) EVENTS.push(ev);
+    CURRENT_GW = maxEvent > 0 ? maxEvent : null;
+
+    // Weekly points = change in cumulative total, so it always agrees with the chart.
+    WEEKLY = {};
+    histories.forEach(h => {
+      const map = {};
+      let prevTotal = 0;
+      h.current.slice().sort((a, b) => a.event - b.event).forEach(c => {
+        map[c.event] = { total: c.total_points, pts: c.total_points - prevTotal };
+        prevTotal = c.total_points;
+      });
+      WEEKLY[h.entry] = map;
+    });
+
+    // League rank after each gameweek (ties broken alphabetically so lines don't overlap).
+    RANKS = {};
+    histories.forEach(h => { RANKS[h.entry] = {}; });
+    EVENTS.forEach(ev => {
+      const rows = histories
+        .filter(h => WEEKLY[h.entry][ev])
+        .map(h => ({ entry: h.entry, name: h.entry_name, total: WEEKLY[h.entry][ev].total }));
+      rows.sort((a, b) => (b.total - a.total) || a.name.localeCompare(b.name));
+      rows.forEach((r, i) => { RANKS[r.entry][ev] = i + 1; });
+    });
+
+    // Winners / losers per gameweek. Suspended managers (as of THAT gameweek)
+    // are skipped, so duty rolls to the next eligible score.
+    RESULTS = {};
+    EVENTS.forEach(ev => {
+      const rows = histories.filter(h => WEEKLY[h.entry][ev]).map(h => ({
+        entry: h.entry, entry_name: h.entry_name, player_name: h.player_name,
+        pts: WEEKLY[h.entry][ev].pts, total: WEEKLY[h.entry][ev].total
+      }));
+      const eligible = rows.filter(r => !isSuspendedAt(r.entry, ev));
+      const pool = eligible.length > 0 ? eligible : rows;
+      if(pool.length === 0){
+        RESULTS[ev] = { rows, winners: [], losers: [], decided: false };
+        return;
       }
-    }
+      const hi = Math.max(...pool.map(r => r.pts));
+      const lo = Math.min(...pool.map(r => r.pts));
+      // Everyone level (e.g. a gameweek that has started but no matches played yet) → nothing decided.
+      const decided = !(hi === lo && pool.length > 1);
+      RESULTS[ev] = {
+        rows,
+        winners: decided ? pool.filter(r => r.pts === hi) : [],
+        losers: decided ? pool.filter(r => r.pts === lo) : [],
+        decided
+      };
+    });
   }
 
-  function renderStandings(data){
-    document.getElementById('league-name').textContent = data.league.name;
-    const results = data.standings.results;
-    ALL_ENTRIES = results.map(r => ({ entry: r.entry, entry_name: r.entry_name, player_name: r.player_name }));
-
-    // Suspended managers stay on the board but are skipped when working out
-    // who nominates/drinks — duty rolls to the next eligible score instead.
-    const eligible = results.filter(r => !SUSPENDED_IDS.has(r.entry));
-    const pool = eligible.length > 0 ? eligible : results;
-    const highPts = Math.max(...pool.map(r => r.event_total));
-    const lowPts = Math.min(...pool.map(r => r.event_total));
-    currentWinners = pool.filter(r => r.event_total === highPts);
-    currentLosers = pool.filter(r => r.event_total === lowPts);
-
-    const table = document.createElement('table');
-    table.className = 'standings';
-    table.innerHTML = `
-      <thead>
-        <tr>
-          <th style="width:34px">#</th>
-          <th>Team</th>
-          <th class="num">GW</th>
-          <th class="num">Total</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${results.map(r => {
-          const moved = r.last_rank && r.last_rank !== r.rank
-            ? (r.last_rank > r.rank
-                ? `<span class="move up">&#9650;${r.last_rank - r.rank}</span>`
-                : `<span class="move down">&#9660;${r.rank - r.last_rank}</span>`)
-            : '';
-          const isSuspended = SUSPENDED_IDS.has(r.entry);
-          let rowClass = '';
-          if(!isSuspended && r.event_total === highPts) rowClass = 'row-winner';
-          else if(!isSuspended && r.event_total === lowPts) rowClass = 'row-loser';
-          const suspendedTag = isSuspended ? '<span class="suspended-tag">Suspended</span>' : '';
-          return `
-          <tr class="${rowClass}">
-            <td class="rank-cell">${r.rank}</td>
-            <td>
-              <div class="team-name clickable-name" data-entry="${r.entry}" data-name="${escapeHtml(r.entry_name)}">${escapeHtml(r.entry_name)} ${moved}${suspendedTag}</div>
-              <div class="manager-name">${escapeHtml(r.player_name)}</div>
-            </td>
-            <td class="num gw-pts">${r.event_total}</td>
-            <td class="num total-pts">${r.total}</td>
-          </tr>`;
-        }).join('')}
-      </tbody>
-    `;
-    const wrap = document.getElementById('standings-wrap');
-    wrap.innerHTML = '';
-    wrap.appendChild(table);
-    attachClickableNameHandlers(wrap);
-
-    if(results.length){
-      const winners = currentWinners, losers = currentLosers;
-      document.getElementById('status-section').style.display = 'block';
-
-      document.getElementById('gw-winner-tag').textContent =
-        winners.length > 1 ? 'Tied — all nominate a shot' : 'Nominates the shot';
-      const winnerNameEl = document.getElementById('gw-winner-name');
-      winnerNameEl.textContent = winners.map(w => w.entry_name).join(' / ');
-      winnerNameEl.classList.toggle('multi', winners.length > 1);
-      document.getElementById('gw-winner-detail').textContent =
-        winners.map(w => `${w.player_name} · ${w.event_total} pts`).join(' · ');
-
-      document.getElementById('gw-loser-tag').textContent =
-        losers.length > 1 ? 'Tied — all owe a shot' : 'Owes a shot';
-      const loserNameEl = document.getElementById('gw-loser-name');
-      loserNameEl.textContent = losers.map(l => l.entry_name).join(' / ');
-      loserNameEl.classList.toggle('multi', losers.length > 1);
-      document.getElementById('gw-loser-detail').textContent =
-        losers.map(l => `${l.player_name} · ${l.event_total} pts`).join(' · ');
-    }
+  // ---- Loading data ----
+  async function fetchLiveHistories(){
+    const standings = await fetchJSON(STANDINGS_URL);
+    const entries = standings.standings.results;
+    const histories = await fetchInBatches(entries, 4, 250, async e => {
+      const url = `https://fantasy.premierleague.com/api/entry/${e.entry}/history/`;
+      const data = await fetchJSON(url);
+      return { entry: e.entry, entry_name: e.entry_name, player_name: e.player_name, current: data.current };
+    });
+    return { histories, leagueName: standings.league.name, ts: Date.now() };
   }
 
-  function escapeHtml(str){
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+  async function readHistoriesCache(){
+    try{
+      const stored = await remoteStorage.get(CACHE_HISTORIES_KEY);
+      if(stored) return JSON.parse(stored.value);
+    }catch(e){ /* no cache */ }
+    return null;
+  }
+
+  function timeLabel(ts){
+    return new Date(ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+  }
+
+  function setLastUpdated(text){
+    document.getElementById('last-updated').textContent = text;
+  }
+
+  function applyHistories(histories, leagueName){
+    document.getElementById('league-name').textContent = leagueName || 'The League';
+    computeDerived(histories);
+    if(CURRENT_GW === null){
+      document.getElementById('standings-wrap').innerHTML = '<div class="loading">No gameweeks played yet.</div>';
+      document.getElementById('bump-wrap').innerHTML = '<div class="loading">No gameweeks played yet.</div>';
+      document.getElementById('status-section').style.display = 'none';
+      return;
+    }
+    renderStandings();
+    renderStatusStrip();
+    renderBumpChart();
   }
 
   let isLoading = false;
 
-  document.getElementById('refresh-btn').addEventListener('click', () => {
-    init(true);
-  });
+  document.getElementById('refresh-btn').addEventListener('click', () => { init(true); });
   init(false);
 
   async function init(forceLive){
@@ -1011,18 +1062,34 @@
     btn.disabled = true;
     btn.textContent = 'Loading…';
     try{
-      await loadSuspended();
-      if(!forceLive){
-        const hydrated = await tryHydrateFromCache();
-        if(hydrated){
-          await syncShotLog();
-          return;
+      await loadSuspensions();
+      const cache = await readHistoriesCache();
+      const fresh = cache && (Date.now() - cache.ts) < CACHE_MAX_AGE_MS;
+
+      if(!forceLive && fresh){
+        applyHistories(cache.histories, cache.leagueName);
+        setLastUpdated(`Gameweek ${CURRENT_GW} · saved data from ${timeLabel(cache.ts)} — tap Refresh for live`);
+      }else{
+        try{
+          const live = await fetchLiveHistories();
+          applyHistories(live.histories, live.leagueName);
+          setLastUpdated(`Gameweek ${CURRENT_GW} · updated ${timeLabel(live.ts)}`);
+          try{ await remoteStorage.set(CACHE_HISTORIES_KEY, JSON.stringify(live)); }
+          catch(cacheErr){ console.warn('Could not cache histories', cacheErr); }
+        }catch(err){
+          console.error(err);
+          if(cache){
+            applyHistories(cache.histories, cache.leagueName);
+            setLastUpdated(`Couldn't refresh — showing saved data from ${timeLabel(cache.ts)}`);
+          }else{
+            document.getElementById('standings-wrap').innerHTML =
+              '<div class="error-msg">Couldn\'t reach the FPL API right now. Hit refresh to try again.</div>';
+            document.getElementById('bump-wrap').innerHTML =
+              '<div class="error-msg">Couldn\'t build the movement chart right now.</div>';
+          }
         }
       }
-      await fetchStandings();
-      await fetchCurrentEvent();
       await syncShotLog();
-      await buildBumpChart();
     }finally{
       isLoading = false;
       btn.disabled = false;
@@ -1030,109 +1097,118 @@
     }
   }
 
-  async function tryHydrateFromCache(){
-    let standingsCache = null, gwCache = null, historiesCache = null;
-    try{
-      const s = await remoteStorage.get(CACHE_STANDINGS_KEY);
-      if(s) standingsCache = JSON.parse(s.value);
-    }catch(e){ }
-    try{
-      const g = await remoteStorage.get(CACHE_CURRENT_GW_KEY);
-      if(g) gwCache = parseInt(g.value, 10);
-    }catch(e){ }
-    try{
-      const h = await remoteStorage.get(CACHE_HISTORIES_KEY);
-      if(h) historiesCache = JSON.parse(h.value);
-    }catch(e){ }
+  // ---- Standings table + this-gameweek strip ----
+  function renderStandings(){
+    const wrap = document.getElementById('standings-wrap');
+    const latest = CURRENT_GW;
+    const res = RESULTS[latest];
+    const winnerIds = new Set(res && res.decided ? res.winners.map(w => w.entry) : []);
+    const loserIds = new Set(res && res.decided ? res.losers.map(l => l.entry) : []);
 
-    if(!standingsCache || gwCache === null || isNaN(gwCache) || !historiesCache) return false;
+    const rows = HISTORIES.map(h => {
+      const w = WEEKLY[h.entry][latest];
+      return {
+        h,
+        rank: RANKS[h.entry][latest],
+        last: RANKS[h.entry][latest - 1],
+        pts: w ? w.pts : null,
+        total: w ? w.total : null
+      };
+    }).sort((a, b) => (a.rank === undefined ? 999 : a.rank) - (b.rank === undefined ? 999 : b.rank));
 
-    lastStandings = standingsCache.data;
-    renderStandings(standingsCache.data);
-    CURRENT_GW = gwCache;
-    computeAndRenderBumpChart(historiesCache.histories);
-
-    const ago = new Date(standingsCache.ts).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-    document.getElementById('last-updated').textContent =
-      `Showing cached data from ${ago} — tap Refresh for live`;
-
-    return true;
+    const table = document.createElement('table');
+    table.className = 'standings';
+    table.innerHTML = `
+      <thead>
+        <tr>
+          <th style="width:34px">#</th>
+          <th>Team</th>
+          <th class="num">GW${latest}</th>
+          <th class="num">Total</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(r => {
+          const moved = r.last && r.rank && r.last !== r.rank
+            ? (r.last > r.rank
+                ? `<span class="move up">&#9650;${r.last - r.rank}</span>`
+                : `<span class="move down">&#9660;${r.rank - r.last}</span>`)
+            : '';
+          let rowClass = '';
+          if(winnerIds.has(r.h.entry)) rowClass = 'row-winner';
+          else if(loserIds.has(r.h.entry)) rowClass = 'row-loser';
+          const suspendedTag = isSuspendedNow(r.h.entry) ? '<span class="suspended-tag">Suspended</span>' : '';
+          return `
+          <tr class="${rowClass}">
+            <td class="rank-cell">${r.rank === undefined ? '–' : r.rank}</td>
+            <td>
+              <div class="team-name clickable-name" data-entry="${r.h.entry}" data-name="${escapeHtml(r.h.entry_name)}">${escapeHtml(r.h.entry_name)} ${moved}${suspendedTag}</div>
+              <div class="manager-name">${escapeHtml(r.h.player_name)}</div>
+            </td>
+            <td class="num gw-pts">${r.pts === null ? '–' : r.pts}</td>
+            <td class="num total-pts">${r.total === null ? '–' : r.total}</td>
+          </tr>`;
+        }).join('')}
+      </tbody>
+    `;
+    wrap.innerHTML = '';
+    wrap.appendChild(table);
+    attachClickableNameHandlers(wrap);
   }
 
-  const PALETTE = ['#e8a33d','#6fbf73','#7fb8e0','#c4759c','#e0763a','#9a8fd9',
-                   '#5fb8a8','#d9c25f','#a8283a','#6b9e5f','#c98f4a','#8f7fd9'];
-
-  async function buildBumpChart(){
-    const wrap = document.getElementById('bump-wrap');
-    try{
-      if(!lastStandings) throw new Error('No standings available yet');
-      const entries = lastStandings.standings.results;
-
-      const histories = await fetchInBatches(entries, 4, 250, async e => {
-        const url = `https://fantasy.premierleague.com/api/entry/${e.entry}/history/`;
-        const data = await fetchJSON(url);
-        return { entry: e.entry, entry_name: e.entry_name, player_name: e.player_name, current: data.current };
-      });
-
-      computeAndRenderBumpChart(histories);
-      try{
-        await remoteStorage.set(CACHE_HISTORIES_KEY, JSON.stringify({ histories, ts: Date.now() }));
-      }catch(cacheErr){ console.warn('Could not cache histories', cacheErr); }
-    }catch(err){
-      console.error(err);
-      let cached = null;
-      try{
-        const stored = await remoteStorage.get(CACHE_HISTORIES_KEY);
-        if(stored) cached = JSON.parse(stored.value);
-      }catch(cacheErr){ }
-      if(cached){
-        computeAndRenderBumpChart(cached.histories);
-      }else{
-        wrap.innerHTML = '<div class="error-msg">Couldn\'t build the movement chart right now.</div>';
-      }
+  function renderStatusStrip(){
+    const section = document.getElementById('status-section');
+    const res = RESULTS[CURRENT_GW];
+    if(!res || !res.decided){
+      section.style.display = 'none';
+      return;
     }
+    section.style.display = 'block';
+    section.querySelector('.section-label').textContent = `Gameweek ${CURRENT_GW}`;
+    const winners = res.winners, losers = res.losers;
+
+    document.getElementById('gw-winner-tag').textContent =
+      winners.length > 1 ? 'Tied — all nominate a shot' : 'Nominates the shot';
+    const winnerNameEl = document.getElementById('gw-winner-name');
+    winnerNameEl.textContent = winners.map(w => w.entry_name).join(' / ');
+    winnerNameEl.classList.toggle('multi', winners.length > 1);
+    document.getElementById('gw-winner-detail').textContent =
+      winners.map(w => `${w.player_name} · ${w.pts} pts`).join(' · ');
+
+    document.getElementById('gw-loser-tag').textContent =
+      losers.length > 1 ? 'Tied — all owe a shot' : 'Owes a shot';
+    const loserNameEl = document.getElementById('gw-loser-name');
+    loserNameEl.textContent = losers.map(l => l.entry_name).join(' / ');
+    loserNameEl.classList.toggle('multi', losers.length > 1);
+    document.getElementById('gw-loser-detail').textContent =
+      losers.map(l => `${l.player_name} · ${l.pts} pts`).join(' · ');
   }
 
-  function computeAndRenderBumpChart(histories){
-    const maxEvent = Math.max(...histories.flatMap(h => h.current.map(c => c.event)));
-    const events = [];
-    for(let ev = 1; ev <= maxEvent; ev++) events.push(ev);
-
-    const totalsByEvent = {};
-    events.forEach(ev => { totalsByEvent[ev] = []; });
-    histories.forEach(h => {
-      h.current.forEach(c => {
-        if(totalsByEvent[c.event]){
-          totalsByEvent[c.event].push({ entry: h.entry, total_points: c.total_points });
-        }
-      });
-    });
-
-    const entryNameMap = {};
-    histories.forEach(h => { entryNameMap[h.entry] = h.entry_name; });
-
-    const ranks = {};
-    histories.forEach(h => { ranks[h.entry] = {}; });
-    events.forEach(ev => {
-      const rows = totalsByEvent[ev].slice().sort((a, b) => {
-        if(b.total_points !== a.total_points) return b.total_points - a.total_points;
-        return entryNameMap[a.entry].localeCompare(entryNameMap[b.entry]);
-      });
-      rows.forEach((row, i) => {
-        ranks[row.entry][ev] = i + 1;
-      });
-    });
-
-    renderBumpChart(histories, ranks, events);
+  function escapeHtml(str){
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
   }
 
-  function renderBumpChart(histories, ranks, events){
+  // ---- Season Movement (bump chart) ----
+  const PALETTE = ['#e8a33d','#6fbf73','#7fb8e0','#c4759c','#e0763a','#9a8fd9',
+                   '#5fb8a8','#d9c25f','#a8283a','#6b9e5f','#c98f4a','#8f7fd9',
+                   '#e06c75','#56b6c2','#c8a2ff','#b5e48c','#f4a261','#8ecae6'];
+
+  function renderBumpChart(){
     const wrap = document.getElementById('bump-wrap');
+    const histories = HISTORIES, ranks = RANKS, events = EVENTS;
     const n = histories.length;
     if(n === 0 || events.length === 0){
       wrap.innerHTML = '<div class="error-msg">Not enough gameweek history yet.</div>';
       return;
     }
+
+    // Stable colours per manager regardless of current order.
+    const colorFor = {};
+    histories.slice().sort((a, b) => a.entry - b.entry).forEach((h, i) => {
+      colorFor[h.entry] = PALETTE[i % PALETTE.length];
+    });
 
     const colWidth = 46;
     const rowHeight = 26;
@@ -1159,8 +1235,8 @@
       }
     });
 
-    histories.forEach((h, idx) => {
-      const color = PALETTE[idx % PALETTE.length];
+    histories.forEach(h => {
+      const color = colorFor[h.entry];
       const points = events
         .map((ev, i) => ranks[h.entry][ev] !== undefined ? `${xFor(i)},${yFor(ranks[h.entry][ev])}` : null)
         .filter(Boolean)
@@ -1176,7 +1252,7 @@
       const lastEv = events[events.length - 1];
       if(ranks[h.entry][lastEv] !== undefined){
         const y = yFor(ranks[h.entry][lastEv]);
-        const initials = h.entry_name.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase();
+        const initials = h.entry_name.split(' ').filter(Boolean).map(w => w[0]).join('').slice(0,2).toUpperCase();
         svg += `<circle class="bump-badge" cx="${xFor(events.length - 1) + 16}" cy="${y}" r="9" fill="${color}" />`;
         svg += `<text x="${xFor(events.length - 1) + 16}" y="${y + 3}" text-anchor="middle" font-size="8.5" font-family="Oswald, sans-serif" font-weight="600" fill="#0b3d2e">${escapeHtmlAttr(initials)}</text>`;
         svg += `<text class="bump-name-tag" x="${xFor(events.length - 1) + 28}" y="${y + 4}" fill="${color}">${escapeHtmlAttr(truncate(h.entry_name, 16))}</text>`;
@@ -1184,14 +1260,17 @@
     });
 
     svg += `</svg>`;
-
     wrap.innerHTML = `<div class="bump-scroll">${svg}</div>`;
 
+    const lastEvent = events[events.length - 1];
+    const ordered = histories.slice().sort((a, b) =>
+      (ranks[a.entry][lastEvent] === undefined ? 999 : ranks[a.entry][lastEvent]) -
+      (ranks[b.entry][lastEvent] === undefined ? 999 : ranks[b.entry][lastEvent]));
     const legend = document.createElement('div');
     legend.className = 'bump-legend';
-    legend.innerHTML = histories.map((h, idx) => `
+    legend.innerHTML = ordered.map(h => `
       <div class="bump-legend-item">
-        <span class="bump-legend-swatch" style="background:${PALETTE[idx % PALETTE.length]}"></span>
+        <span class="bump-legend-swatch" style="background:${colorFor[h.entry]}"></span>
         ${escapeHtmlAttr(h.entry_name)} <span style="opacity:0.5">· ${escapeHtmlAttr(h.player_name)}</span>
       </div>
     `).join('');
@@ -1208,27 +1287,7 @@
     return div.innerHTML;
   }
 
-  async function fetchCurrentEvent(){
-    try{
-      const data = await fetchJSON(BOOTSTRAP_URL);
-      const current = data.events.find(e => e.is_current)
-        || data.events.filter(e => e.finished).slice(-1)[0]
-        || data.events[0];
-      CURRENT_GW = current.id;
-      try{
-        await remoteStorage.set(CACHE_CURRENT_GW_KEY, String(CURRENT_GW));
-      }catch(cacheErr){ console.warn('Could not cache current gameweek', cacheErr); }
-    }catch(err){
-      console.error('Could not determine current gameweek, trying cache', err);
-      try{
-        const stored = await remoteStorage.get(CACHE_CURRENT_GW_KEY);
-        CURRENT_GW = stored ? parseInt(stored.value, 10) : null;
-      }catch(cacheErr){
-        CURRENT_GW = null;
-      }
-    }
-  }
-
+  // ---- Shot Duty: persisted log, kept in step with the FPL scores ----
   async function loadShotLog(){
     try{
       const result = await remoteStorage.get(SHOT_LOG_KEY);
@@ -1246,28 +1305,67 @@
     }
   }
 
+  function slim(r){
+    return { entry: r.entry, entry_name: r.entry_name, player_name: r.player_name };
+  }
+
+  // Build a log record from the FPL scores, keeping any nominations whose
+  // winner is unchanged.
+  function buildRecord(ev, existing){
+    const res = RESULTS[ev];
+    const winners = res.winners.map(slim);
+    const losers = res.losers.map(slim);
+    const nominations = {};
+    winners.forEach(w => {
+      nominations[w.entry] = (existing && existing.nominations && existing.nominations[w.entry]) || null;
+    });
+    return { event: ev, winners, losers, nominations };
+  }
+
+  function recordSig(r){
+    const ids = a => a.map(x => Number(x.entry)).sort((p, q) => p - q).join(',');
+    const noms = Object.keys(r.nominations || {}).sort()
+      .map(k => k + ':' + (r.nominations[k] ? r.nominations[k].entry : '')).join('|');
+    return ids(r.winners) + '/' + ids(r.losers) + '/' + noms;
+  }
+
+  function recordDiffersFromFpl(rec){
+    if(rec.manual) return false; // hand-edited on purpose
+    const res = RESULTS[rec.event];
+    if(!res || !res.decided) return false;
+    const ids = a => a.map(x => Number(x.entry)).sort((p, q) => p - q).join(',');
+    return ids(rec.winners) !== ids(res.winners) || ids(rec.losers) !== ids(res.losers);
+  }
+
   async function syncShotLog(){
-    if(CURRENT_GW === null) return;
-    await loadShotLog();
-
-    const winners = currentWinners.map(w => ({ entry: w.entry, entry_name: w.entry_name, player_name: w.player_name }));
-    const losers = currentLosers.map(l => ({ entry: l.entry, entry_name: l.entry_name, player_name: l.player_name }));
-
-    let record = shotLog.find(r => r.event === CURRENT_GW);
-    if(!record){
-      const nominations = {};
-      winners.forEach(w => { nominations[w.entry] = null; });
-      record = { event: CURRENT_GW, winners, losers, nominations };
-      shotLog.push(record);
-    }else{
-      const nominations = {};
-      winners.forEach(w => { nominations[w.entry] = record.nominations[w.entry] || null; });
-      record.winners = winners;
-      record.losers = losers;
-      record.nominations = nominations;
+    if(CURRENT_GW === null){
+      renderShotSection();
+      return;
     }
+    await loadShotLog();
+    let changed = false;
+
+    EVENTS.forEach(ev => {
+      const res = RESULTS[ev];
+      if(!res || !res.decided) return;
+      const idx = shotLog.findIndex(r => r.event === ev);
+      if(idx === -1){
+        shotLog.push(buildRecord(ev, null));
+        changed = true;
+        return;
+      }
+      // The live gameweek follows the scores until the next one starts.
+      if(ev === CURRENT_GW && !shotLog[idx].manual){
+        const rebuilt = buildRecord(ev, shotLog[idx]);
+        if(recordSig(rebuilt) !== recordSig(shotLog[idx])){
+          shotLog[idx] = rebuilt;
+          changed = true;
+        }
+      }
+    });
+
     shotLog.sort((a, b) => a.event - b.event);
-    await saveShotLog();
+    if(changed) await saveShotLog();
     renderShotSection();
   }
 
@@ -1280,7 +1378,7 @@
     const wrap = document.getElementById('shot-current-wrap');
     const record = shotLog.find(r => r.event === CURRENT_GW);
     if(!record){
-      wrap.innerHTML = '<div class="loading">No gameweek data yet.</div>';
+      wrap.innerHTML = '<div class="loading">Waiting for gameweek scores…</div>';
       return;
     }
 
@@ -1355,7 +1453,17 @@
       return;
     }
 
-    wrap.innerHTML = pastRecords.map(r => {
+    const mismatched = pastRecords.filter(recordDiffersFromFpl);
+    const banner = mismatched.length > 0
+      ? `<div class="history-banner">
+           <span>${mismatched.length} gameweek${mismatched.length === 1 ? '' : 's'} in the log ${mismatched.length === 1 ? "doesn't" : "don't"} match the FPL scores.</span>
+           <button class="history-fix-btn" id="fix-all-btn">Use FPL results</button>
+         </div>`
+      : '';
+
+    const names = arr => arr.map(x => escapeHtml(x.player_name)).join(', ') || '—';
+
+    wrap.innerHTML = banner + pastRecords.map(r => {
       const loserNames = r.losers.map(l =>
         `<span class="clickable-name" data-entry="${l.entry}" data-name="${escapeHtml(l.entry_name)}">${escapeHtml(l.player_name)}</span>`
       ).join(', ');
@@ -1368,12 +1476,20 @@
         return `<div><span class="lbl">${escapeHtml(w.entry_name)} nominated</span>${nomineeHtml}</div>`;
       }).join('');
 
+      let warn = '';
+      if(recordDiffersFromFpl(r)){
+        const fpl = RESULTS[r.event];
+        warn = `<div class="history-warn">FPL scores say: ${names(fpl.losers)} lost · ${names(fpl.winners)} won
+                  <button class="history-fix-btn" data-fix-event="${r.event}">Use this</button></div>`;
+      }
+
       return `
         <div class="history-row" data-event="${r.event}">
           <div class="history-gw">GW${r.event}</div>
           <div class="history-detail">
             <div><span class="lbl">Lost</span>${loserNames || '—'}</div>
             ${nomLines}
+            ${warn}
           </div>
           <button class="history-edit-btn" data-event="${r.event}" title="Edit this gameweek">Edit</button>
         </div>`;
@@ -1388,7 +1504,30 @@
       });
     });
 
+    wrap.querySelectorAll('[data-fix-event]').forEach(btn => {
+      btn.addEventListener('click', () => applyFplResults([parseInt(btn.dataset.fixEvent, 10)]));
+    });
+    const fixAll = document.getElementById('fix-all-btn');
+    if(fixAll){
+      fixAll.addEventListener('click', () => {
+        const events = shotLog.filter(r => r.event !== CURRENT_GW && recordDiffersFromFpl(r)).map(r => r.event);
+        const ok = window.confirm(`Replace ${events.length} gameweek${events.length === 1 ? '' : 's'} with the FPL results? Nominations are kept where the winner is unchanged.`);
+        if(ok) applyFplResults(events);
+      });
+    }
+
     attachClickableNameHandlers(wrap);
+  }
+
+  async function applyFplResults(events){
+    events.forEach(ev => {
+      const idx = shotLog.findIndex(r => r.event === ev);
+      const res = RESULTS[ev];
+      if(idx === -1 || !res || !res.decided) return;
+      shotLog[idx] = buildRecord(ev, shotLog[idx]);
+    });
+    await saveShotLog();
+    renderShotSection();
   }
 
   function attachClickableNameHandlers(container){
@@ -1400,6 +1539,7 @@
     });
   }
 
+  // ---- Profile modal ----
   function openProfile(entryId, entryName){
     currentModalEntry = entryId;
     const items = [];
@@ -1432,7 +1572,7 @@
     }
 
     const suspendBtn = document.getElementById('modal-suspend-btn');
-    const isSuspended = SUSPENDED_IDS.has(entryId);
+    const isSuspended = isSuspendedNow(entryId);
     suspendBtn.textContent = isSuspended ? 'Reinstate into the league' : 'Suspend from nominating/drinking';
     suspendBtn.classList.toggle('is-suspended', isSuspended);
 
@@ -1549,8 +1689,10 @@
       nominations[id] = nomineeId ? (ALL_ENTRIES.find(e => e.entry === nomineeId) || null) : null;
     });
 
+    // manual: true → this record was set by hand, so it's never auto-overwritten
+    // or flagged as a mismatch.
+    const record = { event: eventNum, losers, winners, nominations, manual: true };
     const existingIdx = shotLog.findIndex(r => r.event === eventNum);
-    const record = { event: eventNum, losers, winners, nominations };
     if(existingIdx >= 0){
       shotLog[existingIdx] = record;
     }else{
@@ -1566,6 +1708,7 @@
     if(editingEvent === null) return;
     shotLog = shotLog.filter(r => r.event !== editingEvent);
     await saveShotLog();
+    // If FPL has a result for that week it will reappear on the next sync.
     renderShotSection();
     closeGwEditModal();
   }
